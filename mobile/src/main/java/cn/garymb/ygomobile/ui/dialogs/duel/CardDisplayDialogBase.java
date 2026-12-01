@@ -160,6 +160,10 @@ abstract class CardDisplayDialogBase {
      */
     protected boolean controlerProtocolSide = true;
 
+    /** 展示序是否按 client_card_sort 排（默认 true）：C++ 未 sort 的入口（如特殊召唤列表）
+     *  置 false，保持入参（区域/协议顺序）原样 */
+    protected boolean useClientCardSort = true;
+
     protected TextView tvTitle;
     protected SeekBar sbPage;
     protected View btnOk;
@@ -769,6 +773,50 @@ abstract class CardDisplayDialogBase {
         if (!controlerProtocolSide) return controler & 1;
         GameEngine eng = engine();
         return eng != null ? eng.localPlayer(controler & 1) : (controler & 1);
+    }
+
+    /**
+     * 按 gframe client_card_sort 判据排展示序（{@link CardListSort}），与选卡窗同一判据：
+     * 控制者（己方在前）→ 位置值升序 → 区内序号方向（卡组/墓地/除外/额外降序——即卡组顶与
+     * 最后进入的卡排在左，等价 C++ 查看列表对各区的 rbegin→rend 与 BUTTON_CMD_SHOWLIST 的
+     * 逆序 assign；超量素材按宿主格+叠放序升序，等价 overlayed.begin→end；手卡/场上升序），
+     * 墓地/除外/额外再先比连锁归属（参与最近链的排前）。
+     * <p>返回新列表，元素仍是传入的那些 CardItem 引用（点击回调按对象回查调用方自己的
+     * 下标表，重排不影响任何语义）。
+     */
+    protected List<CardItem> sortByFieldRule(List<CardItem> source) {
+        List<CardItem> out = new ArrayList<>(source);
+        int n = out.size();
+        if (n < 2) return out;
+        GameEngine eng = engine();
+        GameField field = eng != null ? eng.getField() : null;
+        int[] order = new int[n];
+        int[] ctrl = new int[n];
+        int[] loc = new int[n];
+        int[] seq = new int[n];
+        int[] sub = new int[n];
+        int[] rank = new int[n];
+        for (int i = 0; i < n; i++) {
+            CardItem item = out.get(i);
+            int view = viewControler(item.controler);
+            order[i] = i;
+            ctrl[i] = view;
+            loc[i] = item.location;
+            seq[i] = item.sequence;
+            sub[i] = item.subSeq;
+            // 仅墓地/除外/额外需查连锁归属（client_card_sort 只在这三个分支里比链）
+            rank[i] = CardListSort.isChainAwareLocation(item.location)
+                    ? CardListSort.chainRank(field, CardStatusTipHelper.resolveLiveCard(field,
+                            view, item.location, item.sequence, item.subSeq))
+                    : 0;
+        }
+        CardListSort.insertionSort(order, 0, n, ctrl, loc, seq, sub, rank);
+        // 不可查墓期间含墓地卡的列表整表打乱（client_field.cpp ShowSelectCard L450-461：
+        // C++ 查看/发动/确认卡片面板都经 ShowSelectCard 上屏，故本窗同样适用）
+        CardListSort.shuffleIfGraveHidden(field, CardListSort.containsGrave(loc, order), order);
+        List<CardItem> sorted = new ArrayList<>(n);
+        for (int i : order) sorted.add(out.get(i));
+        return sorted;
     }
 
     /** 抬手且未超过按住阈值：视为点击，交由宿主决定发送响应等 */
