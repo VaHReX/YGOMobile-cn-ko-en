@@ -108,6 +108,15 @@ public class GameEngine {
         /** 效果无效居中动画（MSG_CHAIN_NEGATED/DISABLED，showcard=3）：code 为被无效连锁卡码 */
         void onNegatedAnimation(int code);
 
+        /**
+         * 回合计数居中动画（MSG_CARD_HINT 的 CHINT_TURN，duelclient.cpp L4116-4130 的 showcard=6）：
+         * 终焉倒计时/光之护封剑/波动加农炮一类脚本 {@code Card.SetTurnCounter(n)} 的展示。
+         *
+         * @param code  计数卡的当前卡码（大图用，与 C++ {@code showcardcode = pcard->code} 一致）
+         * @param count 剩余回合数（&gt;=1，对应 number.png 第 count-1 格，即数字 count）
+         */
+        default void onTurnCounterAnimation(int code, int count) {}
+
         /** SpecEffectOverlay.isBusy()：供统一动画屏障查询 */
         boolean isSpecEffectBusy();
 
@@ -134,6 +143,13 @@ public class GameEngine {
 
         /** 回放重排（上一步/从头重放）渲染冻结屏障：hold=true 同时冻结 GL 渲染（重算权威态期间保留当前帧不上屏）并抑制/清空 SpecEffectOverlay 居中特效；hold=false 落点后统一解除（驱动逆向补间与恢复正常特效接收）；默认空实现 */
         default void onReplayRenderHold(boolean hold) {}
+
+        /**
+         * 对局内链路状态（断线重连，用户规格）：side 为本地视角（0=我方含 tag 队友、1=对方），
+         * lost=true 表示该侧席位与主机的链路已中断、正在重连（服务端宽限期内）。
+         * 宿主据此在该侧头像上叠转圈动画 + 半透黑底；lost=false 即收回。
+         */
+        default void onLinkStateChanged(int side, boolean lost) {}
     }
 
     // 核心状态与基础设施（协作类经 engine. 引用访问：同包类用包级私有，network 包的 DuelStocHandler 需 public）
@@ -187,6 +203,17 @@ public class GameEngine {
     public boolean serverCapsUndo = false;
     /** 服务端支持 CTOS_ASK_RESEND（YGOProtocol.HOST_CAP_ASK_RESEND） */
     public boolean serverCapsAskResend = false;
+    /** 服务端支持 CTOS_RESUME_GAME（YGOProtocol.HOST_CAP_RESUME）：对局中掉线可接回原席位 */
+    public boolean serverCapsResume = false;
+    /** 本端与主机的链路已中断、正在重连中（用户规格：我方头像转圈 + 半透黑底） */
+    public volatile boolean selfLinkLost;
+    /** 对局中对方（含 tag 对手队）席位正在重连：下标为本地视角侧，0=我方、1=对方 */
+    public final boolean[] peerLinkLost = new boolean[2];
+    /**
+     * 本次断线反馈已由重连流程自身的知会（sys 1502/1405）送达：置位一次供界面在
+     * DISCONNECTED 返回流程里消耗，不再叠加同义的“与服务器连接已断开” toast。
+     */
+    public volatile boolean linkLossNoticeShown;
     /** 服务端确认存在可回退锚点（STOC_UNDO_STATE） */
     public boolean undoAvailable = false;
     /** 撤回一次性闩锁：发出 CTOS_UNDO 置位，「上一次撤回的全量重同步已落地」（UndoClientCoordinator
@@ -197,6 +224,16 @@ public class GameEngine {
 
     /** tag 模式本方是否已发起投降（等待队友回应）：防止对 STOC_TEAMMATE_SURRENDER 自我弹窗与重复发起 */
     public boolean tagSurrenderInitiated = false;
+    /**
+     * 本局是否已发出投降并进入结算（仅非 tag；tag 需队友一并确认，期间对局照常继续、询问仍要作答）：
+     * {@link LobbyActions#sendSurrender()} 置位，STOC_DUEL_START（新一局）/ STOC_DUEL_END 复位。
+     * <p>置位期间 {@link GameActions#sendResponse(byte[])} 丢弃一切应答：投降确认瞬间界面已把在显的
+     * 询问/选择弹窗全部收口，但延迟排布的自动放弃连锁、命令菜单点击等仍可能带着「上一条已作废询问」
+     * 的意志把应答发出去——服务端此刻已按投降判负，迟到应答只会让本端局面被那条效果继续推进，
+     * 而胜负通讯落地后不再走收尾（用户反馈：确认投降后抢点旧询问窗的「是」，只见 YOU LOSE、
+     * 投降失效且不退出对局）。与撤回应答代次屏障同一处置口径。
+     */
+    public volatile boolean surrenderSettling;
     public int gameMode = 0;
     public int gameRule = 0;
     public int gameLflist = 0;
@@ -491,6 +528,73 @@ public class GameEngine {
         connection.launchWindBot(host, port, botCommands, deckFiles);
     }
 
+    /** STOC_JOIN_GAME 已到达（由 {@code DuelStocHandler} 调用）：作废「等待入房回执」看门狗。
+     * <p>对齐 gframe：C++ 在 {@code StartClient} 只对加入他人主机布 5s {@code connect_timeout_event}，
+     * 而 {@code ConnectTimeout} 以 {@code CONNECT_STATE_JOINED} 为准早退；本处把「已入房」记在
+     * 收到 JOIN_GAME 那一刻，连接成功但未入房同样能在限时内报回局域网界面。
+     */
+    public void notifyJoinAck() {
+        connection.notifyJoinAck();
+    }
+
+    /**
+     * 已连上但未收到 STOC_JOIN_GAME 时链路断开（实现见 ConnectionManager）：按 C++
+     * {@code ClientEvent(BEV_EVENT_EOF|ERROR)} 同一分支弹 sys 1402 类文案。
+     *
+     * @return true 表示本次断开发生在入房阶段（界面停在局域网/建主弹窗，不进等待界面）
+     */
+    public boolean onJoinLinkLost() {
+        return connection.onJoinLinkLost();
+    }
+
+    /** 取 gframe 既有系统串作知会文案（实现见 ConnectionManager）：供 network 包构造连接/入房失败文本 */
+    public String sysNotice(int sysId, String fallback) {
+        return connection.sysNotice(sysId, fallback);
+    }
+
+    /**
+     * 对局中本端与主机的链路中断（读线程报错/写失败，或求援用尽的应答无响应）：
+     * 尝试带原席位号接回原对局，实现见 {@code ConnectionManager#beginLinkResume}。
+     *
+     * @return true 表示已进入重连（调用方不得再按断线退界面）
+     */
+    public boolean beginLinkResume(String reason) {
+        return connection.beginLinkResume(reason);
+    }
+
+    /** STOC_RESUME_ACK：服务端已把本席位接回原对局（重同步批紧接在后） */
+    public void onResumeAck(int seat, int turn, int currentPlayer, int phase) {
+        connection.onServerResumeAck(seat, turn, currentPlayer, phase);
+    }
+
+    /** STOC_PEER_LINK_STATE：某席位掉线/重连成功/宽限耗尽 */
+    public void onPeerLinkState(int seat, int state) {
+        connection.onServerPeerLinkState(seat, state);
+    }
+
+    /**
+     * 重连期间收到 {@code ERRMSG_JOINERROR}（服务端已不再保留本席位）：终止重连并按断线收尾。
+     *
+     * @return true 表示该错误已被重连流程消费，调用方不再另弹错
+     */
+    public boolean onLinkResumeRefused() {
+        return connection.onLinkResumeRefused();
+    }
+
+    /** 作废进行中的重连尝试与各席链路标志（新连接建立/主动断开） */
+    public void resetLinkStates() {
+        connection.resetLinkStates();
+    }
+
+    /**
+     * 重连成功后把服务端侧的回合/当前玩家/阶段登记待回填：与撤回共用同一个
+     *「下一次 MSG_RELOAD_FIELD 落地时消费」入口（reload 不携这三项）；与撤回不同的是
+     * chainEvents 走 -1 分支，即局面并未往回走，发动账本/召唤誓约一律不回退。
+     */
+    public void applyResumeAckState(int turn, int currentPlayer, int phase) {
+        undoCoord.onLinkResumeAck(turn, currentPlayer, phase);
+    }
+
     // ==== 录像回放控制（实现见 ConnectionManager） ====
 
     public void loadReplay(String replayPath) {
@@ -598,6 +702,11 @@ public class GameEngine {
     /** tag 模式：本方已发起投降、正在等待队友回应 */
     public boolean isSurrenderPending() {
         return lobbyActions.isSurrenderPending();
+    }
+
+    /** 本局是否已发出投降并进入结算（此期间不再发出任何应答，实现见 GameActions） */
+    public boolean isSurrenderSettling() {
+        return surrenderSettling;
     }
 
     public void sendToDuelist() {
@@ -742,6 +851,24 @@ public class GameEngine {
     public boolean inDuel = false;
     public boolean siding = false;
 
+    /**
+     * 服务端在 SingleDuel::TPResult / TagDuel::TPResult 是否已完成 players 数组与 dp->type 的
+     * 重映射：1v1 交换两个座位、tag 同时交换 (0↔2) 与 (1↔3)。此后 STOC_CHAT 携带的
+     * chat_player_type 不再是 lobby 座位号，而是 game-index（先攻方=0）。
+     * 客户端 selfType 不随之变更（保持大厅座位语义），因此在 duelStarted=true、inDuel=false
+     * 的“等待先攻结果”窗口内，需要依靠本标志将 chat_player_type 先转回 lobby 语义，
+     * 否则同阵营（本人或 tag 队友）的聊天会被错分到右侧对手头像下。
+     *
+     * 写入点：MSG_START（与 inDuel=true 同一 Runnable 内，依据 duelIsFirst 与自身 lobby
+     * team bit 的异或；观战则从 playertype 0x10/0x11 高位直接读出）。
+     * 复位点：STOC_DUEL_START（新一局开球前的安全默认）、STOC_CHANGE_SIDE 与
+     * STOC_WAITING_SIDE（服务端 DuelEndProc 已在这些包前将 dp->type 回写到 pplayer）。
+     * 特别注意：STOC_DUEL_END 一定不能复位——服务端 DuelEndProc 的“非 match”与“match
+     * 已分胜负”分支只下发 STOC_DUEL_END、不会将 dp->type 回写 lobby，本局 game-index
+     * 语义延续到连接断开；提前置 false 会把结算后对手发的“gg”归到我方头像下。
+     */
+    public boolean tpSwapped = false;
+
     /** 回放模式：录像消息经 ReplayPlayer 切片后投入本引擎实况管线渲染；SELECT 询问/胜负结算在 GameMessageParser 侧抑制（应答已录制在文件里，弹选择窗会悬挂流程） */
     public boolean replayMode = false;
     /** 残局（single mode）模式：本地引擎直驱残局 lua，消息投喂本引擎实况管线；与 replayMode 互斥 */
@@ -784,10 +911,45 @@ public class GameEngine {
         return replayPlayer.getReplayZoneCodes(viewPlayer, location);
     }
 
-    /** 观战切视角请求（event_handler.cpp BUTTON_REPLAY_SWAP 观战分支 → is_swapping，实际交换延迟到消息消费点；实现见 DuelViewpointManager） */
+    /** 观战切视角请求（event_handler.cpp BUTTON_REPLAY_SWAP 观战分支 → is_swapping；手动为即时、自动延迟到消息消费点，实现见 DuelViewpointManager） */
     volatile boolean pendingSpectatorSwap;
 
+    /**
+     * 观战者手动「切换视角」的选择（true = 与服务器默认边相反）：跨局保持。
+     * <p>为何必须粘性保存：{@code MSG_START} 在 {@code MessageUIHandler.onStart} 里按报文
+     * {@code playerType} 重新推断 {@link #duelIsFirst}（对齐 duelclient.cpp）。观战端整条消息链
+     * 被动画闸门一段段持住、队列常存积压（日志实证：点击时 {@code inDuel=false} 而本局已接近
+     * 结束、结算时 {@code backlog=true}）——观战者刚点完切换，随后落地的积压 {@code MSG_START}
+     * 就把视角静默还原并把新一局按默认边重建，观感就是「点了完全没反应」，只有先
+     * 「跳到当前」把队列一次性落地、旧 MSG_START 不再在后头等着，之后的切换才能看见。
+     * <p>复位点：新连接建立/断开（换服务器或退出观战回大厅）；新一局不重置，由
+     * {@code onStart} 按其重新叠加视角。
+     */
+    public boolean spectatorViewSwapped;
+
     public void requestSpectatorSwap() { viewpoint.requestSpectatorSwap(); }
+
+    /** 视角自动翻转（solo 逐回合把当回合方转到下方、撤回重同步落位）：仍排到下一个消息消费点，让上一回合的在途动画先播完 */
+    public void requestAutoSpectatorSwap() { viewpoint.requestAutoSpectatorSwap(); }
+
+    /** 作废尚未被消费的视角翻转请求（会话切换点：新一局开场、回放起停），防跨会话残留把当时场地镜像一次 */
+    public void clearPendingSpectatorSwap() { viewpoint.clearPendingSpectatorSwap(); }
+
+    /** 复位观战者的视角选择（新连接建立/断开）：不与下一场服务器的默认边叠加 */
+    public void resetSpectatorViewPreference() {
+        spectatorViewSwapped = false;
+        viewpoint.clearPendingSpectatorSwap();
+    }
+
+    /** 按 MSG_START 的先攻方设定本局视角，观战席位叠加其自身视角选择（实现在 DuelViewpointManager） */
+    public void applyDuelFirstFromPlayerType(int playerType) {
+        viewpoint.applyDuelFirstFromPlayerType(playerType);
+    }
+
+    /** 开局重绑昵称后补一次观战视角对调，使左右昵称与已交换的场面一致（实现在 DuelViewpointManager） */
+    public void applySpectatorViewNames() {
+        viewpoint.applySpectatorViewNames();
+    }
 
     /** 给定协议侧玩家索引（0/1）是否代表我方（2=平局返回 false）；单人模式下双方均为我方 */
     public boolean isSelfSide(int player) {

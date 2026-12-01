@@ -147,6 +147,12 @@ abstract class DuelAnalyzerBase implements YGOProtocol {
     int pendingActionQuestion;
     /** 最近一条 MSG_NEW_PHASE 的阶段值（协议侧位掩码），live 与重放均更新；供 {@link #isPhaseActivationAnchor} 判定 DP/SP。 */
     int livePhase;
+    /**
+     * 已走过的回合数（MSG_NEW_TURN 逐条 +1；{@link #beginSilentReplay} 先归零，重放到回退点停下
+     * 即回退点的回合数）。{@code MSG_RELOAD_FIELD} 不携回合数，现仅供断线重连的 STOC_RESUME_ACK
+     * 把客户端 {@code field.turnCount} 回填到服务端真值（与撤回靠 STOC_UNDO_ACK 补齐同源）。
+     */
+    int liveTurnCount;
     /** 最近一条 MSG_NEW_TURN 的当前回合玩家（协议侧，-1=未定）。live 与重放均更新。 */
     int liveTurnPlayer = -1;
     /** 是否正处于连锁结算中（MSG_CHAINING 置真、CHAIN_END/新回合/新阶段复位）；DP/SP 发动询问仅在不在连锁中才计为锚点。 */
@@ -155,6 +161,15 @@ abstract class DuelAnalyzerBase implements YGOProtocol {
      *  静默重放开始复位；live 与重放共用 analyze，故重放后其值即回退点该有的真实状态，
      *  供 {@link UndoQuestionGuard#resyncAfterUndo} 在 reload 之后补发翻转与顶卡卡码。 */
     boolean liveDeckReversed;
+
+    /** 引擎当前的场地封锁掩码（协议侧位布局：p0 低 16 位、p1 高 16 位，与客户端 disabledField 同构）：
+     *  ocgcore 的 MSG_FIELD_DISABLED 携的是 {@code player[].disabled_location} 的完整累计值而非常量位
+     *  （processor.cpp refresh_location_info：仅在值变化时下发整值），所以本字段只需赋值不需或运算；
+     *  live 与静默重放共用 analyze，且重放从开局重建引擎（开局无封锁，{@link #beginSilentReplay} 归零），
+     *  故重放到回退点停下后本字段即回退点的真值，供 {@link UndoQuestionGuard#resyncAfterUndo} 在重同步批
+     *  末尾补发一条 MSG_FIELD_DISABLED——query_field_info 的 reload 载荷不携禁用态，不补发则客户端只能
+     *  靠发动条数戳剪除白 X，链外适用的封区（戳为 0）永远剪不掉（用户反馈：撤回后白 X 不消失）。 */
+    int liveDisabledField;
 
     // 协作类（同包，持 analyzer 反向引用，共享状态读写本体）
     DuelViewBroadcaster broadcaster;

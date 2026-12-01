@@ -403,7 +403,8 @@ class DragFrameLayoutImpl extends DragFrameLayoutBase {
             // 卡片选中态与状态气泡的取消观察（用户规格：点弹窗自身的按钮/其它弹窗/其它按钮
             // 都要取消被选中的卡）：本层接管的手势不经 Activity.dispatchTouchEvent，故在此
             // 双挂同一登记/结算——登记为「落在决斗场之外」候选，手势落定时若决斗场并未接住
-            // 本次按下即取消选中（收起金色呼吸外框、手卡降回常规高度并收起状态气泡）
+            // 本次按下即取消选中（收起金色呼吸外框、手卡降回常规高度并收起气泡）；长按按住
+            // 浏览产生的选中同样可被取消，但手指还按在场上时让位（例外在 onOutsideGestureUp 内）
             if (action == MotionEvent.ACTION_DOWN) {
                 GameFieldController.onOutsideGestureDown();
             } else {
@@ -452,19 +453,28 @@ class DragFrameLayoutImpl extends DragFrameLayoutBase {
                         childConsumedDown = false;
                         return super.dispatchTouchEvent(ev);
                     }
+                    // 手势独占子视图（卡片图）：按住滑动归子视图（跳卡切换详情），不得被拖窗抢占
+                    // ——否则滑动超过拖窗阈值就会抢走手势并给子视图补发 CANCEL，ACTION_MOVE 丢失
+                    touchOnExclusiveChild = DraggablePopupHelper
+                            .isTouchOnGestureExclusiveView(ev.getRawX(), ev.getRawY());
+                    if (touchOnExclusiveChild) {
+                        childConsumedDown = false;
+                        return super.dispatchTouchEvent(ev);
+                    }
                     handleDrag(ev);
                     boolean result = super.dispatchTouchEvent(ev);
                     childConsumedDown = result;
                     return result || true;
 
                 case MotionEvent.ACTION_MOVE:
-                    if (!touchOnScrollable && !touchOnCollapseWidget && hasPressedScrollableChild()) {
+                    if (!touchOnScrollable && !touchOnCollapseWidget && !touchOnExclusiveChild
+                            && hasPressedScrollableChild()) {
                         // DOWN 时预判定漏了、但可滚动子视图（滑块/列表）实际已接住并在跟踪：
                         // 改判为滚动手势交回子视图，禁止起拖 dialog
                         touchOnScrollable = true;
                         return super.dispatchTouchEvent(ev);
                     }
-                    if (!touchOnScrollable && !touchOnCollapseWidget) {
+                    if (!touchOnScrollable && !touchOnCollapseWidget && !touchOnExclusiveChild) {
                         handleDrag(ev);
                         if (dragging) {
                             if (childConsumedDown) {
@@ -480,13 +490,14 @@ class DragFrameLayoutImpl extends DragFrameLayoutBase {
 
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
-                    if (!touchOnScrollable && !touchOnCollapseWidget) {
+                    if (!touchOnScrollable && !touchOnCollapseWidget && !touchOnExclusiveChild) {
                         handleDrag(ev);
                     }
                     boolean upResult = super.dispatchTouchEvent(ev);
                     dragging = false;
                     touchOnScrollable = false;
                     touchOnCollapseWidget = false;
+                    touchOnExclusiveChild = false;
                     childConsumedDown = false;
                     return childConsumedDown ? upResult : (upResult || true);
             }
